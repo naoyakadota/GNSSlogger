@@ -13,7 +13,8 @@ def enter_or_create(ftp: ftplib.FTP, remote_dir: str) -> bool:
     """Enter the path recursively and return True if its final folder existed."""
     path = PurePosixPath("/" + remote_dir.strip("/"))
     if path == PurePosixPath("/"):
-        raise ValueError("FTP remote directory must not be the server root")
+        ftp.cwd("/")
+        return True
 
     ftp.cwd("/")
     parts = path.parts[1:]
@@ -68,7 +69,17 @@ def main() -> int:
         print("FTP preflight: configuration could not be read", file=sys.stderr)
         return 2
 
-    remote_dir = config.get("ftp", "remote_dir")
+    remote_dir = config.get("ftp", "legacy_remote_dir", fallback=config.get("ftp", "remote_dir", fallback="/"))
+    mode = config.get("storage", "file_format", fallback="legacy").lower()
+    targets = []
+    if mode in ("legacy", "both"):
+        targets.append(remote_dir)
+    if mode in ("gnssrefl", "both"):
+        root = config.get("ftp", "gnssrefl_remote_dir", fallback=config.get("ftp", "refl_remote_dir", fallback=remote_dir))
+        site = config.get("device", "site_id").lower()
+        for key, default, enabled in (("nmea_subdir", "nmea", True), ("raw_subdir", "raw", False)):
+            if config.getboolean("storage", default + "_logging", fallback=enabled):
+                targets.append(str(PurePosixPath(root) / config.get("storage", key, fallback=default) / site))
     ftp = ftplib.FTP()
     try:
         print(f"FTP preflight: checking {remote_dir}")
@@ -79,18 +90,20 @@ def main() -> int:
         )
         ftp.login(config.get("ftp", "user"), config.get("ftp", "password"))
         ftp.voidcmd("TYPE I")
-        final_existed = enter_or_create(ftp, remote_dir)
-
-        if final_existed:
-            log_count, other_count = count_remote_files(ftp)
-            print(f"Remote directory already exists: {remote_dir}")
-            print(f"Existing .log files: {log_count}; other entries: {other_count}")
-            answer = input("Use this existing directory for this device? [y/N]: ").strip().lower()
-            if answer not in {"y", "yes"}:
-                print("Installation cancelled; existing FTP directory was not approved.")
-                return 3
-
-        test_upload(ftp)
+        for remote_dir in dict.fromkeys(targets):
+            print(f"Checking destination: {remote_dir}")
+            final_existed = enter_or_create(ftp, remote_dir)
+    
+            if final_existed:
+                log_count, other_count = count_remote_files(ftp)
+                print(f"Remote directory already exists: {remote_dir}")
+                print(f"Existing .log files: {log_count}; other entries: {other_count}")
+                answer = input("Use this existing directory for this device? [y/N]: ").strip().lower()
+                if answer not in {"y", "yes"}:
+                    print("Installation cancelled; existing FTP directory was not approved.")
+                    return 3
+    
+            test_upload(ftp)
         print("FTP preflight passed: upload, size check, and delete succeeded.")
         return 0
     except Exception as exc:

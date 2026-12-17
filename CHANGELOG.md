@@ -1,4 +1,10 @@
 # Changelog
+## 2.3.1
+
+- Added format-aware interactive installation and FTP destination checks; preserve existing storage settings and paths. More intuitive description (e.g. legacy vs gnssrefl).
+- Added optional hierarchical GNSS UTC storage, four-character site IDs, gzip and hierarchical FTP archives for gnssrefl-compatible datalogging
+- Added persistent pre-anchor journals, monotonic UTC backdating and per-RMC updates without host clock fallback.
+- A feature to prevent files from flooding - the system now deletes the oldest files.
 
 ## 2.3.0 - 2026-12-16
 
@@ -8,7 +14,6 @@
 - Added binary-aware auto detection and byte-activity watchdog for raw-only mode.
 - Upload and archive both daily formats, excluding current-day files.
 - Installer preserves logging options on update and restarts the installed service to activate changes.
-- Added Sony ASCII startup example, updated English/Japanese documentation and added mixed-stream regression tests.
 
 ## 2.2.0 - 2026-09-26
 
@@ -73,3 +78,11 @@
 ## 1.1.0
 
 - Initial GPS logger release.
+
+### v2.3.1 — Storage retention update
+
+- Add five-minute capacity checks with 10 GiB log limit and 2 GiB free-space reserve.
+- Delete uploaded logs first, then inactive unuploaded logs by default; protect active and FTP-reserved files.
+- Preserve retention settings on installer upgrades.
+
+- Clarify FTP configuration keys: `legacy_remote_dir` and `gnssrefl_remote_dir`; old keys remain accepted as fallbacks.

@@ -3,16 +3,21 @@
 
 Original code: Naoya Kadota, 2020
 Portfolio: https://nkadota.com
-Version: 2.3.0
+Version: 2.3.1
 """
 
 import configparser
+import gzip
+import struct
+import uuid
+import re
+import calendar
 import ftplib
 import os
 import shutil
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone, timedelta
 from pathlib import Path, PurePosixPath
 
 import schedule
@@ -39,7 +44,7 @@ ftp_host = config.get("ftp", "host")
 ftp_user = config.get("ftp", "user")
 ftp_password = config.get("ftp", "password")
 ftp_port = config.getint("ftp", "port", fallback=21)
-ftp_remote_dir = config.get("ftp", "remote_dir")
+ftp_remote_dir = config.get("ftp", "legacy_remote_dir", fallback=config.get("ftp", "remote_dir", fallback="/"))
 
 serial_port_setting = config.get("serial", "port", fallback="auto").strip()
 serial_baud_setting = config.get("serial", "baud", fallback="auto").strip().lower()
@@ -68,11 +73,148 @@ reset_reconnect_wait_sec = config.getfloat("reset", "reconnect_wait_sec", fallba
 
 upload_time = config.get("upload", "daily_at", fallback="00:10")
 upload_retry_minutes = config.getint("upload", "retry_interval_minutes", fallback=60)
+if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", upload_time):
+    raise ValueError("upload.daily_at must be HH:MM (24-hour)")
+if upload_retry_minutes < 1:
+    raise ValueError("upload.retry_interval_minutes must be >= 1")
 log_dir = Path(config.get("storage", "log_dir"))
 nmea_logging = config.getboolean("storage", "nmea_logging", fallback=True)
 raw_logging = config.getboolean("storage", "raw_logging", fallback=False)
 if not (nmea_logging or raw_logging):
     raise ValueError("Enable at least one of nmea_logging or raw_logging")
+
+file_format = config.get("storage", "file_format", fallback="legacy").lower()
+site_id = config.get("device", "site_id", fallback="").lower()
+compression = config.get("storage", "compression", fallback="gzip").lower()
+compression_level = config.getint("storage", "compression_level", fallback=6)
+nmea_subdir = config.get("storage", "nmea_subdir", fallback="nmea")
+raw_subdir = config.get("storage", "raw_subdir", fallback="raw")
+refl_remote_dir = config.get("ftp", "gnssrefl_remote_dir", fallback=config.get("ftp", "refl_remote_dir", fallback=ftp_remote_dir))
+minimum_year = config.getint("time", "minimum_year", fallback=2020)
+if file_format not in ("legacy", "gnssrefl", "both"):
+    raise ValueError("invalid file_format")
+if file_format != "legacy" and not re.fullmatch(r"[a-z0-9]{4}", site_id):
+    raise ValueError("site_id must be four ASCII letters/digits")
+if compression not in ("gzip", "none") or not 0 <= compression_level <= 9:
+    raise ValueError("invalid compression settings")
+if any(not re.fullmatch(r"[A-Za-z0-9_-]+", x) or x.lower() in ("uploaded", "pending") for x in (nmea_subdir, raw_subdir)) or nmea_subdir == raw_subdir:
+    raise ValueError("invalid storage subdirectories")
+
+max_storage_mb = config.getint("storage", "max_storage_mb", fallback=10240)
+min_free_space_mb = config.getint("storage", "min_free_space_mb", fallback=2048)
+delete_unuploaded_on_full = config.getboolean("storage", "delete_unuploaded_on_full", fallback=True)
+if max_storage_mb < 1 or min_free_space_mb < 0:
+    raise ValueError("invalid storage capacity limits")
+
+storage_lock = threading.RLock()
+upload_reserved = set()
+sealed_paths = set()
+
+class GNSSClock:
+    def __init__(self):
+        self.anchor = None
+        self.tick = None
+        self.spool = None
+
+    def update(self, line, tick=None):
+        tick = time.monotonic() if tick is None else tick
+        try:
+            body, checksum = line.strip().split("*")
+            value = 0
+            for c in body[1:]:
+                value ^= ord(c)
+            if len(checksum) != 2 or value != int(checksum, 16):
+                return
+            fields = body.split(",")
+            if not re.fullmatch(r"\$[A-Z]{2}RMC", fields[0]):
+                return
+            stamp = datetime.strptime(fields[9] + fields[1][:6], "%d%m%y%H%M%S").replace(tzinfo=timezone.utc)
+            if stamp.year < minimum_year or fields[2] not in ("A", "V") or not re.fullmatch(r"[0-9]{6}(?:\.[0-9]+)?", fields[1]) or not re.fullmatch(r"[0-9]{6}", fields[9]):
+                return
+            self.anchor, self.tick = stamp, tick
+        except (ValueError, IndexError):
+            return
+
+    def now(self):
+        if self.anchor is None:
+            return None
+        return self.anchor + timedelta(seconds=max(0, time.monotonic() - self.tick))
+
+clock = GNSSClock()
+
+def refl_path(stamp, raw=False):
+    subdir = raw_subdir if raw else nmea_subdir
+    suffix = "bin" if raw else "A"
+    return log_dir / subdir / site_id / str(stamp.year) / f"{site_id}{stamp:%j}0.{stamp:%y}.{suffix}"
+
+def write_refl(path, data, durable=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Never overwrite an already finalized day if the clock moves backwards.
+    archived = log_dir / "Uploaded" / path.relative_to(log_dir)
+    if any(x.exists() for x in (Path(str(path)+".gz"), archived, Path(str(archived)+".gz"))) or (path.exists() and path in sealed_paths):
+        path = path.with_name(path.name + ".late")
+    with path.open("ab") as stream:
+        stream.write(data)
+        if durable:
+            stream.flush()
+            os.fsync(stream.fileno())
+
+# Each process owns a unique journal; abandoned journals are never dated
+# using a later process's monotonic clock.
+PENDING_HEADER = struct.Struct("!dII")
+
+def spool_chunk(tick, data, lines):
+    if clock.spool is None:
+        directory = log_dir / "pending" / site_id
+        directory.mkdir(parents=True, exist_ok=True)
+        clock.spool = directory / (uuid.uuid4().hex + ".journal")
+    raw = data if raw_logging else b""
+    nmea = "".join(lines).encode("utf-8") if nmea_logging else b""
+    with clock.spool.open("ab") as stream:
+        stream.write(PENDING_HEADER.pack(tick, len(raw), len(nmea)) + raw + nmea)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+def resolve_spool():
+    if clock.spool is None:
+        return
+    # Rename before replay: interruption leaves a recovery journal, never
+    # automatically replayed (which could duplicate already appended bytes).
+    source = clock.spool
+    replay = source.with_suffix(".recovery")
+    source.rename(replay)
+    clock.spool = None
+    with replay.open("rb") as stream:
+        while True:
+            header = stream.read(PENDING_HEADER.size)
+            if not header:
+                break
+            tick, nr, nn = PENDING_HEADER.unpack(header)
+            raw, nmea = stream.read(nr), stream.read(nn)
+            if len(raw) != nr or len(nmea) != nn:
+                raise IOError("incomplete pending journal")
+            stamp = clock.anchor + timedelta(seconds=tick-clock.tick)
+            if raw:
+                write_refl(refl_path(stamp, True), raw, durable=True)
+            if nmea:
+                write_refl(refl_path(stamp), nmea, durable=True)
+    # Retain recovery source until output is durable.
+    replay.unlink()
+
+
+def compress_file(path):
+    target = Path(str(path) + ".gz")
+    if target.exists():
+        raise RuntimeError(f"compression conflict: {target}")
+    temp = Path(str(target) + ".partial")
+    with path.open("rb") as src, temp.open("wb") as dst:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=dst, compresslevel=compression_level, mtime=0) as zipped:
+            shutil.copyfileobj(src, zipped)
+        dst.flush()
+        os.fsync(dst.fileno())
+    os.replace(temp, target)
+    path.unlink()
+    return target
 
 
 
@@ -378,11 +520,30 @@ def append_raw(data: bytes, timestamp: datetime) -> None:
 
 def record_chunk(parser: MixedStreamParser, data: bytes, timestamp: datetime) -> bool:
     """Save bytes before parsing; return whether watchdog activity occurred."""
-    if raw_logging:
-        append_raw(data, timestamp)
-    lines = parser.feed(data) if nmea_logging else []
-    for line in lines:
-        append_sentence(line, timestamp)
+    with storage_lock:
+        if file_format in ("legacy", "both") and raw_logging:
+            append_raw(data, timestamp)
+        lines = parser.feed(data) if nmea_logging or file_format != "legacy" else []
+        if file_format != "legacy":
+            tick = time.monotonic()
+            if clock.anchor is None:
+                spool_chunk(tick, data, lines)
+                for line in lines:
+                    clock.update(line, tick)
+                if clock.anchor is not None:
+                    resolve_spool()
+            else:
+                for line in lines:
+                    clock.update(line, tick)
+                stamp = clock.anchor + timedelta(seconds=tick-clock.tick)
+                if raw_logging:
+                    write_refl(refl_path(stamp, True), data)
+                if nmea_logging:
+                    for line in lines:
+                        write_refl(refl_path(stamp), line.encode("utf-8"))
+        if nmea_logging and file_format in ("legacy", "both"):
+            for line in lines:
+                append_sentence(line, timestamp)
     # Preserve the existing NMEA watchdog in NMEA modes. In raw-only mode,
     # any received bytes count as activity (including unknown binary formats).
     return bool(lines) if nmea_logging else bool(data)
@@ -431,9 +592,34 @@ def GNSSlogger() -> None:
 
 def pending_log_files() -> list[Path]:
     """Return complete daily logs in either format, even if now disabled."""
-    today = datetime.now().strftime("_%Y-%m-%d")
-    return sorted(path for ext in (".log", ".bin") for path in log_dir.glob("*" + ext)
-                  if path.is_file() and not path.stem.endswith(today))
+    with storage_lock:
+        today = datetime.now().strftime("_%Y-%m-%d")
+        result = sorted(path for ext in (".log", ".bin") for path in log_dir.glob("*" + ext)
+                        if path.is_file() and not path.stem.endswith(today))
+        # Include queued hierarchical files even after switching back to legacy.
+        if clock.anchor is None:
+            return result
+        cutoff = clock.now().date()
+        for subdir, suffix in ((nmea_subdir, "A"), (raw_subdir, "bin")):
+            for path in sorted((log_dir / subdir).glob("*/*/*")):
+                match = re.fullmatch(r"([a-z0-9]{4})([0-9]{3})0\.([0-9]{2})\." + suffix + r"(\.gz)?", path.name)
+                if not match or not path.is_file():
+                    continue
+                try:
+                    year = int(path.parent.name)
+                    doy = int(match[2])
+                    if path.parent.parent.name != match[1] or year % 100 != int(match[3]) or not 1 <= doy <= 365 + calendar.isleap(year):
+                        continue
+                    day = datetime(year, 1, 1).date() + timedelta(days=doy-1)
+                except ValueError:
+                    continue
+                if day >= cutoff:
+                    continue
+                if not match[4] and compression == "gzip":
+                    path = compress_file(path)
+                sealed_paths.add(path)
+                result.append(path)
+        return result
 
 
 def ensure_remote_directory(ftp: ftplib.FTP, remote_dir: str) -> None:
@@ -459,9 +645,14 @@ def remote_size(ftp: ftplib.FTP, name: str):
 
 
 def archive_uploaded(path: Path) -> None:
+    with storage_lock:
+        _archive_uploaded(path)
+
+def _archive_uploaded(path: Path) -> None:
     archive_dir = log_dir / "Uploaded"
     archive_dir.mkdir(mode=0o755, exist_ok=True)
-    destination = archive_dir / path.name
+    destination = archive_dir / path.relative_to(log_dir)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         if destination.stat().st_size == path.stat().st_size:
             path.unlink()
@@ -511,23 +702,30 @@ def upload_one_file(ftp: ftplib.FTP, path: Path) -> None:
 
 def ftp_uploader() -> bool:
     """Upload complete logs. False asks the scheduler to retry later."""
-    files = pending_log_files()
+    with storage_lock:
+        files = pending_log_files()
+        upload_reserved.update(files)
     if not files:
         print("FTP: nothing to upload")
         return True
-    ftp = ftplib.FTP()
+    ftp = None
     try:
+        ftp = ftplib.FTP()
         ftp.connect(ftp_host, port=ftp_port, timeout=20)
         ftp.login(ftp_user, ftp_password)
         ftp.voidcmd("TYPE I")
-        ensure_remote_directory(ftp, ftp_remote_dir)
         for path in files:
+            relative = path.relative_to(log_dir)
+            root = ftp_remote_dir if len(relative.parts) == 1 else refl_remote_dir
+            ensure_remote_directory(ftp, str(PurePosixPath(root) / relative.parent.as_posix()))
             upload_one_file(ftp, path)
         return True
     except Exception as exc:
         print(f"FTP upload failed; will retry later: {exc}")
         return False
     finally:
+        with storage_lock:
+            upload_reserved.difference_update(files)
         try:
             ftp.quit()
         except Exception:
@@ -557,23 +755,133 @@ def retry_upload_if_needed() -> None:
         run_scheduled_upload()
 
 
+class UploadSchedule:
+    """Daily gate in the selected clock; periodic scans use monotonic time."""
+    def __init__(self, daily_at, interval_minutes):
+        self.hour, self.minute = map(int, daily_at.split(":"))
+        self.interval = interval_minutes * 60
+        self.last_day = None
+        self.last_tick = None
+
+    def due(self, now, tick):
+        if now is None or (now.hour, now.minute) < (self.hour, self.minute):
+            return False
+        return (self.last_day != now.date() or self.last_tick is None
+                or tick - self.last_tick >= self.interval)
+
+    def mark(self, now, tick):
+        self.last_day = now.date()
+        self.last_tick = tick
+
+
 def uploader_scheduler() -> None:
-    schedule.every().day.at(upload_time).do(run_scheduled_upload)
-    schedule.every(max(1, upload_retry_minutes)).minutes.do(retry_upload_if_needed)
-    # A reboot after the scheduled time should not delay old files another day.
-    if pending_log_files():
-        run_scheduled_upload()
+    if file_format == "legacy":
+        # Preserve the legacy local-time schedule and startup catch-up.
+        schedule.every().day.at(upload_time).do(run_scheduled_upload)
+        schedule.every(upload_retry_minutes).minutes.do(retry_upload_if_needed)
+        if pending_log_files():
+            run_scheduled_upload()
+        while True:
+            try:
+                schedule.run_pending()
+            except Exception as exc:
+                print(f"upload scheduler error; continuing: {exc}")
+            time.sleep(1)
+    planner = UploadSchedule(upload_time, upload_retry_minutes)
     while True:
         try:
-            schedule.run_pending()
+            with storage_lock:
+                now = clock.now()
+            tick = time.monotonic()
+            if planner.due(now, tick):
+                run_scheduled_upload()
+                planner.mark(now, time.monotonic())
         except Exception as exc:
             print(f"upload scheduler error; continuing: {exc}")
         time.sleep(1)
 
 
+def retention_kind(path):
+    """Recognize only logger-owned file layouts, never arbitrary user files."""
+    parts = path.relative_to(log_dir).parts
+    archived = parts[0] == "Uploaded"
+    if archived:
+        parts = parts[1:]
+    if len(parts) == 1 and re.fullmatch(r".+_[0-9]{4}-[0-9]{2}-[0-9]{2}\.(log|bin)", parts[0]):
+        return archived
+    if (len(parts) == 4 and parts[0] in (nmea_subdir, raw_subdir)
+            and re.fullmatch(r"[a-z0-9]{4}", parts[1])
+            and re.fullmatch(r"[0-9]{4}", parts[2])):
+        suffix = "A" if parts[0] == nmea_subdir else "bin"
+        if re.fullmatch(parts[1] + r"[0-9]{3}0\." + parts[2][-2:] + r"\." + suffix + r"(?:\.gz|\.late|\.gz\.partial)?", parts[3]):
+            return archived
+    if (not archived and len(parts) == 3 and parts[0] == "pending"
+            and re.fullmatch(r"[a-z0-9]{4}", parts[1])
+            and re.fullmatch(r"[0-9a-f]{32}\.(journal|recovery)", parts[2])):
+        return False
+    return None
+
+
+def enforce_storage_limits():
+    """Delete oldest archived logs first, then inactive unuploaded logs."""
+    with storage_lock:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        protected = set(upload_reserved)
+        if clock.spool is not None:
+            protected.add(clock.spool)
+        if file_format in ("legacy", "both"):
+            protected.update((current_log_path(datetime.now()), current_raw_path(datetime.now())))
+        if file_format != "legacy" and clock.anchor is not None:
+            for raw in (False, True):
+                path = refl_path(clock.now(), raw)
+                protected.update((path, Path(str(path) + ".late"), Path(str(path) + ".gz")))
+        total = 0
+        candidates = []
+        for root, dirs, names in os.walk(log_dir, followlinks=False):
+            dirs[:] = [d for d in dirs if not (Path(root)/d).is_symlink()]
+            for name in names:
+                path = Path(root)/name
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                total += stat.st_size
+                kind = retention_kind(path)
+                if kind is not None and path not in protected and (kind or delete_unuploaded_on_full):
+                    candidates.append((not kind, stat.st_mtime_ns, str(path), path, stat.st_size))
+        limit = max_storage_mb * 1024**2
+        reserve = min_free_space_mb * 1024**2
+        def reasons():
+            return [reason for condition, reason in ((total > limit, "log capacity"), (shutil.disk_usage(log_dir).free < reserve, "low free space")) if condition]
+        for unuploaded, _, _, path, size in sorted(candidates):
+            why = reasons()
+            if not why:
+                break
+            try:
+                path.unlink()
+                total -= size
+                print(f"retention deleted {path} ({size} bytes; {'UNUPLOADED DATA LOSS' if unuploaded else 'uploaded'}; {', '.join(why)})", flush=True)
+            except OSError as exc:
+                print(f"retention deletion failed: {path}: {exc}", flush=True)
+        if reasons():
+            print(f"retention warning: limits unmet; no eligible files remain ({total} bytes)", flush=True)
+
+
+def retention_worker():
+    while True:
+        try:
+            enforce_storage_limits()
+        except Exception as exc:
+            print(f"retention error; continuing: {exc}", flush=True)
+        time.sleep(300)
+
+
 def main() -> None:
     logger_thread = threading.Thread(target=GNSSlogger, name="gnss-logger")
     uploader_thread = threading.Thread(target=uploader_scheduler, name="ftp-uploader", daemon=True)
+    threading.Thread(target=retention_worker, name="storage-retention", daemon=True).start()
     logger_thread.start()
     uploader_thread.start()
     logger_thread.join()

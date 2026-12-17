@@ -1,4 +1,4 @@
-# GPS Logger 2.3.0
+# GPS Logger 2.3.1
 
 [English](README.md) | 日本語
 
@@ -65,28 +65,7 @@ sudo ./setup.sh
 `python3-lgpio`は、現行Raspberry Piでgpiozeroが利用するGPIO backendを提供します。
 installerは、このsystem packageを専用virtual environmentから参照できるようにします。
 
-installerが質問する内容:
-
-1. device/site名
-2. FTP server address
-3. FTP user ID
-4. FTP password（入力は画面に表示されません）
-5. FTP上の親directory（device/site名は自動付加）
-6. ローカルGNSS data directory
-
-ローカル保存先の既定値:
-
-```text
-/home/<インストール実行ユーザー>/GPS_data/<device-name>/
-```
-
-baudは`auto`、GPIO resetは有効・timeout 5分、upload時刻はRaspberry Pi OSのシステム時間で00:10が既定値です。これらの設定は`config.ini`で変更可能です。
-
-例えば、`device/site名`に`ELORA1`、FTP親directoryに`/Naoya_FieldSensors/GPS`を入力すると、実際の保存先は次のように自動生成されます。
-
-```text
-/Naoya_FieldSensors/GPS/ELORA1
-```
+新規インストールでは機器名、FTP認証情報、保存形式（1 legacy、2 gnssrefl、3 both）、2/3の場合のみ4文字の局ID、NMEA/Raw記録の有無、形式に応じたFTP保存先、ローカル保存先を質問します。legacyのFTP先は完全なパス、gnssreflのFTP先はnmea/とraw/を作成する親ディレクトリです。機器名は自動付加しません。更新時は既存の保存設定とFTPパスを保持します。詳細設定は既定値をconfig.iniに書き込みます。
 
 ### FTP事前検証
 
@@ -189,7 +168,7 @@ host = ftp.example.org
 port = 21
 user = gps-logger
 password = local-secret
-remote_dir = /YourFirstDirectory/YourSecondDirectory/<YourDeviceName>
+legacy_remote_dir = /YourFirstDirectory/YourSecondDirectory/<YourDeviceName>
 
 [serial]
 port = auto
@@ -251,7 +230,7 @@ sudo systemctl restart gps-logger.service
 
 自動でNMEAを出力する受信機ではcommentだけの状態にしてください。UTF-8/ASCII text command用で、binary command packetには対応しません。
 
-### 9.1. NMEAとRaw観測の並行記録（v.2.2.0からv2.3.0への更新）
+### 9.1. NMEAとRaw観測の並行記録（v2.3.0）
 
 `/etc/gps-logger/config.ini` の既存の `[storage]` に以下を設定し、serviceを再起動します。
 
@@ -262,15 +241,15 @@ nmea_logging = true
 raw_logging = true
 ```
 
-既存の `log_dir` は変更不要です。新項目がない旧configではそれぞれ `true` / `false` が適用されます。両方をfalseにはできません。`.log` はNMEAのみ、`.bin` はNMEA、RTCM、UBX、command応答、その他の受信バイト列をすべて無加工で保存します。RINEXやRTCM専用ファイルではない点に注意してください。各ファイルはホスト(linux os)のシステムが用いる日付ごとに分割され、FTPで個別転送されます。
+既存の `log_dir` は変更不要です。新項目がない旧configではそれぞれ `true` / `false` が適用されます。両方をfalseにはできません。`.log` はNMEAのみ、`.bin` はNMEA、RTCM、UBX、command応答、その他の受信バイト列をすべて無加工で保存します。RINEXやRTCM専用ファイルではありません。`legacy`モードの場合，各ファイルはホスト(linux os)のシステムが用いる日付ごとに分割され、FTPで個別転送されます。
 
 既存の `after_no_valid_nmea_sec` はNMEA有効時にはNMEA、Raw専用モードでは受信バイトの有無を監視します。自動検出はNMEAおよび正常なRTCM3/UBXフレームを対象とします。他形式のRaw専用受信機はportとbaudを固定してください。NMEA抽出で識別するバイナリフレームはRTCM3とUBXのみですが、Raw記録はパーサーに依存しません。
 
 ## 10. FTP転送動作
 
-- 通常の初回: 毎日00:10（Raspberry Piのlocal time）
-- service起動時に過去日fileがあれば即時試行
-- 失敗後: 成功するまで60分ごとに再試行
+- 毎日の初回: `daily_at`（既定00:10）。legacyはOSローカル時刻、gnssrefl/bothはGNSS UTC。
+- legacyは起動時に過去日fileを即時試行。gnssrefl/bothはRMC確定と設定時刻を待ち、設定時刻以降なら即時探索。
+- gnssrefl/bothは設定時刻以降、成功・対象なしの場合も `retry_interval_minutes`（既定60分）ごとに単調時計で再探索。legacyは失敗時に再試行。
 - 当日file: 転送しない
 - 転送名: 最初は非表示の`.partial` file
 - 検証: localとremoteのbyte sizeが一致すること
@@ -351,12 +330,26 @@ USB再接続、受信機電源、journalを確認します。必要なら`port`�
 
 ### FTPに失敗する
 
-journalでlogin、path、権限、size確認、同名file競合のerrorを確認してください。完全な`remote_dir`が正しいか確認します。未検証local fileは保持され、1時間ごとに再試行します。
+journalでlogin、path、権限、size確認、同名file競合のerrorを確認してください。完全な`legacy_remote_dir`が正しいか確認します。未検証local fileは保持され、1時間ごとに再試行します。
 
 ## 15. セキュリティ
 
 - FTPは認証情報とdataを暗号化しませんs。適切に管理されたnetworkでのみ使用してください。SFTPは未実装です。
 - `config.ini`には復元可能なFTP passwordがあるため、権限`0600`を維持します。　そのため、rootのパスワード管理には注意してください。
 - serviceはrootで実行されます
+
+
+## 16. その他
+### 2.3.1: gnssrefl互換保存
+
+サービス停止後 `/etc/gps-logger/config.ini` を編集します。`[device] site_id = ex01`（英数字4文字）、`[storage] file_format = gnssrefl`、`nmea_logging = true`、`raw_logging = true`、`compression = gzip`、`compression_level = 6`、`nmea_subdir = nmea`、`raw_subdir = raw`、`[ftp] gnssrefl_remote_dir = /REFL_CODE`（共有ルート）を設定し再起動します。既定は `legacy`、`both` は両形式を保存します。従来のFTP先は `legacy_remote_dir` のままです。setupは新設定を保持します。
+
+保存例：`nmea/ex01/2026/ex013510.26.A.gz`、`raw/ex01/2026/ex013510.26.bin.gz`。rawは独自拡張です。記録中は非圧縮、終了日分を圧縮して階層を保持したまま転送・Uploadedへ移動します。`compression = none` で新形式の圧縮を無効化できます。旧形式は従来のローカル日付・非圧縮を維持します。新形式使用時の転送時刻はUTCです。
+
+ソフトウェア内部のUTCはチェックサム正常で有効な日付・時刻の-RMCセンテンスを受信するたびに更新します。時刻確定前は測位情報はpending/site のプロセス別ジャーナルに別途保存し、確定後にシステム内の経過時間情報からUTCを逆算し日別に移行します。再起動で残った .journal や移行中断の .recovery は手動復旧用に保持します。ファイル命名形式はビッグエンディアンのdouble（単調時計秒）、uint32のraw長とNMEA長、続いてrawとNMEAです。日付境界はチャンク単位です。
+
+### 容量ベースの自動削除
+
+起動時と5分ごとにログディレクトリ内の通常ファイルの合計サイズと、そのファイルシステムの空き容量を確認します。`[storage]` の既定値は `max_storage_mb = 10240`（10 GiB）、`min_free_space_mb = 2048`（2 GiB）、`delete_unuploaded_on_full = true` です。転送済みを更新日時の古い順に削除し、不足時は非アクティブな未転送ログ（放置されたジャーナルや late ファイルを含む）を削除します。記録中の日別ファイル、現在のジャーナル、FTP予約済みファイルは保護し、圧縮・復元とは排他制御します。未知のファイルは容量に算入しますが削除しません。削除と容量不足はログに出力します。未転送データを保護するには `delete_unuploaded_on_full = false` を設定してください。全保存モードに適用されます。
 
 更新履歴は[CHANGELOG.md](CHANGELOG.md)を参照してください。
