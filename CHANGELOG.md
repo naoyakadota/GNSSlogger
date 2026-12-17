@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.3.0 - 2026-12-16
+
+- Added optional lossless-as-received raw serial logging (`.bin`) alongside NMEA (`.log`).
+- Added configurable `[storage] nmea_logging` and `raw_logging` with legacy-compatible defaults.
+- Replaced line-based serial reads with incremental NMEA/RTCM3/UBX framing; validates binary checksums and preserves successful probe bytes.
+- Added binary-aware auto detection and byte-activity watchdog for raw-only mode.
+- Upload and archive both daily formats, excluding current-day files.
+- Installer preserves logging options on update and restarts the installed service to activate changes.
+- Added Sony ASCII startup example, updated English/Japanese documentation and added mixed-stream regression tests.
+
 ## 2.2.0 - 2026-09-26
 
 - Made `port = auto` the default for new installations so replacement GNSS

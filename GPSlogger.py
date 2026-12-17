@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Simple GNSS NMEA logger with daily FTP upload.
+"""Simple GNSS NMEA and raw binary logger with daily FTP upload.
 
 Original code: Naoya Kadota, 2020
 Portfolio: https://nkadota.com
-Version: 2.2.0
+Version: 2.3.0
 """
 
 import configparser
@@ -69,6 +69,11 @@ reset_reconnect_wait_sec = config.getfloat("reset", "reconnect_wait_sec", fallba
 upload_time = config.get("upload", "daily_at", fallback="00:10")
 upload_retry_minutes = config.getint("upload", "retry_interval_minutes", fallback=60)
 log_dir = Path(config.get("storage", "log_dir"))
+nmea_logging = config.getboolean("storage", "nmea_logging", fallback=True)
+raw_logging = config.getboolean("storage", "raw_logging", fallback=False)
+if not (nmea_logging or raw_logging):
+    raise ValueError("Enable at least one of nmea_logging or raw_logging")
+
 
 
 class OptionalGPSReset:
@@ -207,8 +212,109 @@ def decode_nmea_sentence(raw_line: bytes) -> str | None:
         return None
 
 
+def crc24q(data: bytes) -> int:
+    """RTCM 3 CRC, including the three-byte frame header."""
+    crc = 0
+    for byte in data:
+        crc ^= byte << 16
+        for _ in range(8):
+            crc <<= 1
+            if crc & 0x1000000:
+                crc ^= 0x1864CFB
+    return crc
+
+
+def ubx_checksum(data: bytes) -> bytes:
+    a = b = 0
+    for byte in data:
+        a = (a + byte) & 255
+        b = (b + a) & 255
+    return bytes((a, b))
+
+
+class MixedStreamParser:
+    """Incremental NMEA/RTCM3/UBX demultiplexer; raw logging is independent.
+
+    Valid binary frames are consumed whole, including embedded '$' and LF.
+    Bad checksums trigger resynchronization. NMEA checksums are deliberately
+    not required, preserving the legacy logger's acceptance of text sentences.
+    """
+
+    def __init__(self):
+        self.buffer = bytearray()
+        self.binary_frames = 0
+
+    def feed(self, data: bytes) -> list[str]:
+        self.buffer.extend(data)
+        lines = []
+        buf = self.buffer
+        while buf:
+            first = buf[0]
+            if first == 0xD3:
+                if len(buf) < 3:
+                    break
+                if buf[1] & 0xFC:
+                    del buf[0]
+                    continue
+                size = 6 + ((buf[1] & 3) << 8 | buf[2])
+                if len(buf) < size:
+                    break
+                frame = bytes(buf[:size])
+                valid = crc24q(frame[:-3]) == int.from_bytes(frame[-3:], "big")
+            elif first == 0xB5:
+                if len(buf) < 2:
+                    break
+                if buf[1] != 0x62:
+                    del buf[0]
+                    continue
+                if len(buf) < 6:
+                    break
+                size = 8 + int.from_bytes(buf[4:6], "little")
+                if len(buf) < size:
+                    break
+                frame = bytes(buf[:size])
+                valid = ubx_checksum(frame[2:-2]) == frame[-2:]
+            elif first == 0x24:
+                # Stop at a new sync marker or a non-text byte. Never allow
+                # an incomplete NMEA line to swallow an adjacent binary frame.
+                end = None
+                for i in range(1, min(len(buf), 4097)):
+                    c = buf[i]
+                    if c == 10:
+                        end = i + 1
+                        line = decode_nmea_sentence(bytes(buf[:end]))
+                        if line is not None:
+                            lines.append(line)
+                        break
+                    if c == 36 or (c != 13 and not 32 <= c <= 126):
+                        end = i
+                        break
+                if end is None:
+                    if len(buf) <= 4096:
+                        break
+                    end = 4096
+                del buf[:end]
+                continue
+            else:
+                # Drop uninterpreted bytes without losing a possible sync.
+                # Those bytes remain intact in the separate raw file.
+                del buf[0]
+                continue
+            if valid:
+                self.binary_frames += 1
+                del buf[:size]
+            else:
+                del buf[0]
+        return lines
+
+
+def read_serial_chunk(ser) -> bytes:
+    """Drain available bytes without waiting for a newline in binary data."""
+    return ser.read(max(1, min(65536, ser.in_waiting)))
+
+
 def open_serial():
-    """Open a receiver and optionally identify its port and baud from NMEA."""
+    """Open receiver; retain every byte read from the successful probe."""
     fixed_port = serial_port_setting.lower() != "auto"
     fixed_baud = serial_baud_setting != "auto"
     last_error = None
@@ -219,15 +325,18 @@ def open_serial():
                 print(f"serial probe: {port} at {baud} baud")
                 ser = serial.Serial(port, baud, timeout=serial_read_timeout_sec)
                 send_startup_commands(ser)
-                # Fully fixed settings keep the old immediate-connect behavior.
                 if fixed_port and fixed_baud:
                     return ser, None, port, baud
                 deadline = time.monotonic() + max(1.0, serial_auto_probe_sec)
+                parser = MixedStreamParser()
+                pending = bytearray()
                 while time.monotonic() < deadline:
-                    raw_line = ser.readline()
-                    if raw_line.startswith(b"$"):
+                    chunk = read_serial_chunk(ser)
+                    pending.extend(chunk)
+                    lines = parser.feed(chunk)
+                    if lines or (raw_logging and parser.binary_frames):
                         print(f"serial detected: {port} at {baud} baud")
-                        return ser, raw_line, port, baud
+                        return ser, bytes(pending), port, baud
             except Exception as exc:
                 last_error = exc
             if ser is not None:
@@ -235,7 +344,7 @@ def open_serial():
                     ser.close()
                 except Exception:
                     pass
-    message = "serial detection failed: no $-prefixed NMEA sentence received"
+    message = "serial detection failed: no NMEA or enabled raw GNSS frame received"
     if last_error is not None:
         message += f"; last error: {last_error}"
     raise serial.SerialException(message)
@@ -248,51 +357,69 @@ def current_log_path(timestamp: datetime) -> Path:
 def append_sentence(line: str, timestamp: datetime) -> None:
     path = current_log_path(timestamp)
     is_new = not path.exists()
-    with path.open("a", encoding="utf-8") as file:
+    with path.open("a", encoding="utf-8", newline="") as file:
         file.write(line)
     if is_new:
         print(f"new log file created: {path}")
 
 
+def current_raw_path(timestamp: datetime) -> Path:
+    return current_log_path(timestamp).with_suffix(".bin")
+
+
+def append_raw(data: bytes, timestamp: datetime) -> None:
+    path = current_raw_path(timestamp)
+    is_new = not path.exists()
+    with path.open("ab") as file:
+        file.write(data)
+    if is_new:
+        print(f"new raw log file created: {path}")
+
+
+def record_chunk(parser: MixedStreamParser, data: bytes, timestamp: datetime) -> bool:
+    """Save bytes before parsing; return whether watchdog activity occurred."""
+    if raw_logging:
+        append_raw(data, timestamp)
+    lines = parser.feed(data) if nmea_logging else []
+    for line in lines:
+        append_sentence(line, timestamp)
+    # Preserve the existing NMEA watchdog in NMEA modes. In raw-only mode,
+    # any received bytes count as activity (including unknown binary formats).
+    return bool(lines) if nmea_logging else bool(data)
+
+
 def GNSSlogger() -> None:
-    """Continuously reconnect, read NMEA, and append it to a daily file."""
+    """Continuously reconnect and record configured daily streams."""
     serial_error = 0
-    last_valid_sentence = time.monotonic()
+    last_activity = time.monotonic()
     log_dir.mkdir(parents=True, exist_ok=True)
+    print(f"logging enabled: NMEA={nmea_logging}, raw={raw_logging}")
     while True:
         ser = None
         try:
             ser, pending_raw, selected_port, selected_baud = open_serial()
             print(f"serial connected: {selected_port} at {selected_baud} baud")
             serial_error = 0
+            parser = MixedStreamParser()
             while True:
-                raw_line = pending_raw if pending_raw is not None else ser.readline()
+                chunk = pending_raw if pending_raw is not None else read_serial_chunk(ser)
                 pending_raw = None
-                if raw_line:
-                    line = decode_nmea_sentence(raw_line)
-                    if line is not None:
-                        last_valid_sentence = time.monotonic()
-                        append_sentence(line, datetime.now())
-                # Finite serial timeout allows this check even when input is silent.
-                if (
-                    reset_after_no_nmea_sec > 0
-                    and time.monotonic() - last_valid_sentence
-                    >= reset_after_no_nmea_sec
-                ):
-                    print("no valid $-prefixed NMEA sentence within the reset interval")
+                if chunk and record_chunk(parser, chunk, datetime.now()):
+                    last_activity = time.monotonic()
+                if (reset_after_no_nmea_sec > 0 and time.monotonic() - last_activity
+                        >= reset_after_no_nmea_sec):
+                    kind = "NMEA sentence" if nmea_logging else "serial bytes"
+                    print(f"no valid {kind} within the reset interval")
                     gps_reset.pulse()
-                    last_valid_sentence = time.monotonic()
+                    last_activity = time.monotonic()
                     break
         except Exception as exc:
             print(f"serial connection failed (attempt {serial_error}): {exc}")
             serial_error += 1
-            if (
-                reset_after_no_nmea_sec > 0
-                and time.monotonic() - last_valid_sentence
-                >= reset_after_no_nmea_sec
-            ):
+            if (reset_after_no_nmea_sec > 0 and time.monotonic() - last_activity
+                    >= reset_after_no_nmea_sec):
                 gps_reset.pulse()
-                last_valid_sentence = time.monotonic()
+                last_activity = time.monotonic()
         finally:
             if ser is not None:
                 try:
@@ -303,9 +430,10 @@ def GNSSlogger() -> None:
 
 
 def pending_log_files() -> list[Path]:
-    """Return complete daily logs; today's file is still being written."""
-    today_suffix = datetime.now().strftime("_%Y-%m-%d.log")
-    return sorted(path for path in log_dir.glob("*.log") if not path.name.endswith(today_suffix))
+    """Return complete daily logs in either format, even if now disabled."""
+    today = datetime.now().strftime("_%Y-%m-%d")
+    return sorted(path for ext in (".log", ".bin") for path in log_dir.glob("*" + ext)
+                  if path.is_file() and not path.stem.endswith(today))
 
 
 def ensure_remote_directory(ftp: ftplib.FTP, remote_dir: str) -> None:

@@ -1,8 +1,8 @@
-# GPS Logger 2.2.0
+# GPS Logger 2.3.0
 
 [English](README.md) | 日本語
 
-USB接続したGNSS受信機から`$`で始まるNMEAセンテンスを日毎テキストファイルへ記録し、記録済みファイルをFTPサーバーへ送るRaspberry Pi用サービスです。
+USB接続したGNSS受信機から`$`で始まるNMEAセンテンスを日毎テキストファイルへ記録し、必要に応じて受信バイト列も無加工で保存し、記録済みファイルをFTPサーバーへ送るRaspberry Pi用サービスです。
 
 原作者: **Naoya Kadota** — https://nkadota.com
 
@@ -17,7 +17,7 @@ USB接続したGNSS受信機から`$`で始まるNMEAセンテンスを日毎テ
 - systemdによる自動起動・自動再起動
 - 機体設定とFTP認証情報をGit repositoryの外に保存
 
-先頭文字が`$`である行を記録対象とします。NMEA checksumの検証は行いません。
+NMEA/RTCM3/UBX混在ストリームから、`$`で始まる完全なASCII行を抽出します。RTCM3のCRCとUBX checksumはフレーム識別に使用しますが、NMEA checksumの検証は必須としません。
 
 ## 2. 対応環境
 
@@ -26,7 +26,7 @@ USB接続したGNSS受信機から`$`で始まるNMEAセンテンスを日毎テ
 - Raspberry Pi OS LiteまたはDesktop
 - 32-bitまたは64-bit
 - インストール時にネットワーク接続されたRaspberry Pi
-- テキストNMEAを出力できるUSBシリアルGNSS受信機
+- USBシリアルGNSS受信機（NMEA、RTCM3、UBX、またはport/baud固定で任意のバイト列）
 
 Raspberry Pi OS公式download:
 https://www.raspberrypi.com/software/operating-systems/
@@ -133,6 +133,7 @@ GNSS観測データ               ~/GPS_data/<device-name>/
 ```text
 /home/pi/GPS_data/ELORA1/
 ├── elora1_2026-09-26.log        # 当日分・記録中
+├── elora1_2026-09-26.bin        # 任意のRawログ
 └── Uploaded/
     └── elora1_2026-09-25.log    # 転送・検証済み
 ```
@@ -213,6 +214,8 @@ retry_interval_minutes = 60
 
 [storage]
 log_dir = /home/pi/GPS_data/<YourDeviceName>
+nmea_logging = true
+raw_logging = false
 ```
 
 実際のpasswordをGit、README、screenshot、issue reportへ入れないでください。
@@ -226,7 +229,7 @@ log_dir = /home/pi/GPS_data/<YourDeviceName>
 
 これにより、受信機を別個体へ交換して`/dev/serial/by-id/`名が変わっても再検出できます。NMEAを出力するserial機器が複数ある場合は、使用する`/dev/serial/by-id/...` pathを`port`へ手動指定してください。
 
-`baud = auto`では、設定された候補を順番に試し、`$`で始まるセンテンスを受信できた値を採用します。portやbaudが既知なら固定値も指定できます。
+`baud = auto`では、設定された候補を順番に試し、完全なNMEA行、またはRaw記録有効時はchecksumが正しいRTCM3/UBXフレームを受信できた値を採用します。portやbaudが既知なら固定値も指定できます。
 
 ## 9. Startup serial commands
 
@@ -248,6 +251,21 @@ sudo systemctl restart gps-logger.service
 
 自動でNMEAを出力する受信機ではcommentだけの状態にしてください。UTF-8/ASCII text command用で、binary command packetには対応しません。
 
+### 9.1. NMEAとRaw観測の並行記録（v.2.2.0からv2.3.0への更新）
+
+`/etc/gps-logger/config.ini` の既存の `[storage]` に以下を設定し、serviceを再起動します。
+
+```ini
+[storage]
+log_dir = /home/pi/GPS_data/<YourDeviceName>
+nmea_logging = true
+raw_logging = true
+```
+
+既存の `log_dir` は変更不要です。新項目がない旧configではそれぞれ `true` / `false` が適用されます。両方をfalseにはできません。`.log` はNMEAのみ、`.bin` はNMEA、RTCM、UBX、command応答、その他の受信バイト列をすべて無加工で保存します。RINEXやRTCM専用ファイルではない点に注意してください。各ファイルはホスト(linux os)のシステムが用いる日付ごとに分割され、FTPで個別転送されます。
+
+既存の `after_no_valid_nmea_sec` はNMEA有効時にはNMEA、Raw専用モードでは受信バイトの有無を監視します。自動検出はNMEAおよび正常なRTCM3/UBXフレームを対象とします。他形式のRaw専用受信機はportとbaudを固定してください。NMEA抽出で識別するバイナリフレームはRTCM3とUBXのみですが、Raw記録はパーサーに依存しません。
+
 ## 10. FTP転送動作
 
 - 通常の初回: 毎日00:10（Raspberry Piのlocal time）
@@ -256,7 +274,7 @@ sudo systemctl restart gps-logger.service
 - 当日file: 転送しない
 - 転送名: 最初は非表示の`.partial` file
 - 検証: localとremoteのbyte sizeが一致すること
-- 公開: 検証済みpartialを最終`.log`名へrename
+- 公開: 検証済みpartialを最終`.log`または`.bin`名へrename
 - local archive: 検証後のみ`Uploaded/`へ移動
 
 remoteに同名・同sizeの最終fileがある場合は既に転送済みとみなし、local fileをarchiveします。sizeが異なる場合は競合としてlocal fileを保持し、errorを記録します。
@@ -289,7 +307,7 @@ sudo ./setup.sh
 
 ## 13. GitHub以前・パッケージ化していないバージョンからの移行
 
-旧serviceの自動検出・削除は意図的に実装していません。2.2.0を入れる前に候補を一覧し、旧serviceを手動停止してください。
+旧serviceの自動検出・削除は意図的に実装していません。2.3.0を入れる前に候補を一覧し、旧serviceを手動停止してください。
 
 ```bash
 systemctl list-unit-files | grep -i gps

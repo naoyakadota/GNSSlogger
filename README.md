@@ -1,16 +1,16 @@
-# GPS Logger 2.2.0
+# GPS Logger 2.3.0
 
 English | [日本語](README.ja.md)
 
 A small Raspberry Pi service that records `$`-prefixed NMEA sentences from a
-USB GNSS receiver into daily text files and uploads completed files to an FTP
-server.
+USB GNSS receiver into daily text files, optionally records the original serial
+bytes, and uploads completed files to an FTP server.
 
 Original author and maintainer: **Naoya Kadota** — https://nkadota.com
 
 ## 1. Main features
 
-- one daily log file per device/site;
+- daily NMEA (`.log`) and optional raw serial (`.bin`) files per device/site;
 - automatic USB serial-port and baud-rate detection;
 - optional text startup commands for receivers that do not output NMEA until
   commanded;
@@ -21,8 +21,9 @@ Original author and maintainer: **Naoya Kadota** — https://nkadota.com
 - automatic startup and restart through systemd;
 - device settings and FTP credentials stored outside the Git repository.
 
-The logger considers a line valid for logging when its first character is `$`.
-It does not perform NMEA checksum validation.
+The logger extracts complete printable ASCII `$`-prefixed NMEA lines from
+NMEA/RTCM3/UBX streams. RTCM3 CRC and UBX checksums are checked for frame
+identification; NMEA checksum validation is not required.
 
 ## 2. Supported environment
 
@@ -31,7 +32,7 @@ The target is the current Raspberry Pi OS based on Debian 13 (Trixie):
 - Raspberry Pi OS Lite or Desktop;
 - 32-bit or 64-bit;
 - a Raspberry Pi with network access during installation;
-- a USB serial GNSS receiver that can output text NMEA sentences.
+- a USB serial GNSS receiver (NMEA, RTCM3, UBX, or raw bytes with fixed port and baud).
 
 The installer creates a dedicated Python virtual environment. It does not use
 `sudo pip` to modify the system Python installation.
@@ -66,13 +67,13 @@ The u-blox ZED-F9P integration manual specifies active-low RESET_N and a minimum
 100 ms Low pulse; this package uses 200 ms:
 https://content.u-blox.com/sites/default/files/ZED-F9P_IntegrationManual_UBX-18010802.pdf
 
-No external hardware watchdog HAT is required by version 2.2.0.
+No external hardware watchdog HAT is required by version 2.3.0.
 
 ## 4. Installation from GitHub
 
 
 ```bash
-sudo apt updateå
+sudo apt update
 sudo apt install -y git python3-venv python3-lgpio
 git clone https://github.com/naoyakadota/GNSSlogger
 cd GNSSlogger
@@ -160,11 +161,12 @@ Generated files look like:
 ```text
 /home/pi/GPS_data/ELORA1/
 ├── elora1_2026-09-26.log        # current day; still being written
+├── elora1_2026-09-26.bin        # optional raw serial stream
 └── Uploaded/
     └── elora1_2026-09-25.log    # uploaded and locally archived
 ```
 
-The current-day file is never uploaded. Files from completed dates move to
+Current-day files are never uploaded. Files from completed dates move to
 `Uploaded/` only after successful remote verification.
 
 ## 6. Confirm that files are being generated
@@ -242,6 +244,8 @@ retry_interval_minutes = 60
 
 [storage]
 log_dir = /home/pi/GPS_data/ELORA1
+nmea_logging = true
+raw_logging = false
 ```
 
 Do not copy a real password into Git, README files, screenshots, or issue
@@ -260,8 +264,8 @@ At runtime, `port = auto` checks:
 2. USB serial devices reported by pySerial under `/dev/ttyACM*` and
    `/dev/ttyUSB*`.
 
-For `baud = auto`, each configured baud is tried until a `$`-prefixed sentence
-is received. A known configuration may instead use a fixed path and/or fixed
+For `baud = auto`, each configured baud is tried until a complete NMEA line
+or (if raw logging is enabled) a checksum-valid RTCM3/UBX frame is received. A known configuration may instead use a fixed path and/or fixed
 integer baud.
 
 ## 9. Startup serial commands
@@ -285,6 +289,29 @@ Rules:
 Leave the file with comments only if the receiver outputs NMEA automatically.
 This file supports UTF-8/ASCII text commands, not binary command packets.
 
+### 9.1. Parallel NMEA and raw observation logging (v2.3.0)
+
+Edit `/etc/gps-logger/config.ini` and restart the service:
+
+```ini
+[storage]
+log_dir = /home/pi/GPS_data/ELORA1
+nmea_logging = true
+raw_logging = true
+```
+
+Keep the existing `log_dir`. Missing keys default to `true` / `false` respectively.
+Either output can be disabled, but not both. `.log` remains NMEA-only; `.bin`
+contains **all received serial bytes**, including NMEA, RTCM, UBX, command
+responses and unrecognized bytes. It is neither a RINEX file nor an RTCM-only
+file. Both formats are rotated by host local date and uploaded independently.
+
+The existing `after_no_valid_nmea_sec` timeout watches NMEA when NMEA logging
+is enabled, and watches received bytes in raw-only mode. Auto detection in raw
+mode recognizes valid RTCM3 or UBX frames (or NMEA); for other binary formats,
+set both port and baud explicitly. Only RTCM3 and UBX framing are recognized
+for NMEA separation; raw capture itself does not depend on the parser.
+
 ## 10. FTP upload behavior
 
 - First normal attempt: every day at 00:10 local Raspberry Pi time.
@@ -293,7 +320,7 @@ This file supports UTF-8/ASCII text commands, not binary command packets.
 - Current-day file: never uploaded.
 - Upload name: hidden `.partial` file first.
 - Verification: local and remote byte sizes must match.
-- Publication: verified partial file is renamed to the final `.log` name.
+- Publication: verified partial file is renamed to the final `.log` or `.bin` name.
 - Local archive: moved into `Uploaded/` only after verification.
 
 If the final remote file already exists with the same size, it is treated as a
@@ -333,7 +360,7 @@ existing final directory.
 ## 13. Migration from version 2.1.0
 
 Automatic detection or removal of old service units is intentionally not
-implemented. Before installing 2.2.0, list likely units and manually disable
+implemented. Before installing 2.3.0, list likely units and manually disable
 the old one:
 
 ```bash

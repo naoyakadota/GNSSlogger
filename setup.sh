@@ -87,6 +87,8 @@ old_commands_file="$(existing_value serial startup_commands_file)"
 old_command_delay="$(existing_value serial startup_command_delay_sec)"
 old_command_terminator="$(existing_value serial startup_command_terminator)"
 old_log_dir="$(existing_value storage log_dir)"
+old_nmea_logging="$(existing_value storage nmea_logging)"
+old_raw_logging="$(existing_value storage raw_logging)"
 old_reset_enabled="$(existing_value reset enabled)"
 old_reset_gpio="$(existing_value reset gpio_bcm)"
 old_reset_timeout="$(existing_value reset after_no_valid_nmea_sec)"
@@ -138,6 +140,8 @@ command_delay="${old_command_delay:-0.2}"
 command_terminator="${old_command_terminator:-CRLF}"
 default_log_dir="${old_log_dir:-$install_home/GPS_data/$device_name}"
 log_dir="$(prompt_default 'GNSS data directory' "$default_log_dir")"
+nmea_logging="${old_nmea_logging:-true}"
+raw_logging="${old_raw_logging:-false}"
 reset_enabled="${old_reset_enabled:-true}"
 reset_gpio="${old_reset_gpio:-17}"
 reset_timeout="${old_reset_timeout:-300}"
@@ -172,7 +176,7 @@ chmod 0600 "$tmp_config"
     "$reset_enabled" "$reset_gpio" "$reset_timeout" "$reset_pulse" "$reconnect_wait"
   printf '[upload]\ndaily_at = %s\nretry_interval_minutes = %s\n\n' \
     "$upload_time" "$retry_minutes"
-  printf '[storage]\nlog_dir = %s\n' "$log_dir"
+  printf '[storage]\nlog_dir = %s\nnmea_logging = %s\nraw_logging = %s\n' "$log_dir" "$nmea_logging" "$raw_logging"
 } > "$tmp_config"
 
 # Prove the destination before the logger service is installed or started.
@@ -204,7 +208,8 @@ chmod 0600 "$commands_file"
 
 install -m 0644 "$source_dir/gps-logger.service" "$service_path"
 systemctl daemon-reload
-systemctl enable --now gps-logger.service
+systemctl enable gps-logger.service
+systemctl restart gps-logger.service
 
 today="$(date +%F)"
 current_log="$log_dir/${device_name,,}_$today.log"
