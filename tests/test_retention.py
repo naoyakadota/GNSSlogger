@@ -27,3 +27,21 @@ class RetentionTests(unittest.TestCase):
         with mock.patch.multiple(gps, delete_unuploaded_on_full=False, min_free_space_mb=2), mock.patch.object(gps.shutil,'disk_usage',return_value=mock.Mock(free=0)):
             gps.enforce_storage_limits()
         self.assertTrue(old.exists()); self.assertFalse(sent.exists())
+    def test_scan_and_unlink_outside_lock(self):
+        import threading
+        sent=self.make('Uploaded/ex01_2026-01-01.bin', 1200000)
+        def check():
+            acquired=[]
+            def probe():
+                ok=gps.storage_lock.acquire(timeout=0.5); acquired.append(ok)
+                if ok: gps.storage_lock.release()
+            t=threading.Thread(target=probe); t.start(); t.join()
+            self.assertEqual(acquired,[True])
+        walk=gps.os.walk; unlink=Path.unlink
+        def scan(*a,**kw):
+            check(); return walk(*a,**kw)
+        def remove(path,*a,**kw):
+            check(); return unlink(path,*a,**kw)
+        with mock.patch.object(gps.os,'walk',side_effect=scan), mock.patch.object(Path,'unlink',remove):
+            gps.enforce_storage_limits()
+        self.assertFalse(sent.exists())

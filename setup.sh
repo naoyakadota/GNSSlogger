@@ -266,7 +266,7 @@ if [[ "$file_format" != gnssrefl ]]; then
 fi
 if [[ "$file_format" != legacy ]]; then
   echo "Station ID: $site_id; FTP base: $refl_root"
-  echo "Find hierarchical logs: find '$log_dir' -type f"
+  echo "Find uploaded logs: find '$log_dir/Uploaded' -type f"
 fi
 echo "Service status: systemctl status gps-logger.service"
 echo "Service logs: journalctl -u gps-logger.service -f"

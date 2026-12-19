@@ -3,7 +3,7 @@
 
 Original code: Naoya Kadota, 2020
 Portfolio: https://nkadota.com
-Version: 2.3.1
+Version: 2.3.3
 """
 
 import configparser
@@ -143,15 +143,30 @@ class GNSSClock:
 clock = GNSSClock()
 
 def refl_path(stamp, raw=False):
-    subdir = raw_subdir if raw else nmea_subdir
     suffix = "bin" if raw else "A"
-    return log_dir / subdir / site_id / str(stamp.year) / f"{site_id}{stamp:%j}0.{stamp:%y}.{suffix}"
+    return log_dir / f"{site_id}{stamp:%j}0.{stamp:%y}.{suffix}"
+
+def refl_relative(path):
+    """Canonical archive/server path for flat or older hierarchical logs."""
+    relative = path.relative_to(log_dir)
+    if len(relative.parts) != 1:
+        return relative
+    match = re.fullmatch(r"([a-z0-9]{4})([0-9]{3})0\.([0-9]{2})\.(A|bin)(?:\.gz)?", path.name)
+    if not match:
+        return relative
+    year = 2000 + int(match[3])
+    return Path(nmea_subdir if match[4] == "A" else raw_subdir) / match[1] / str(year) / path.name
+
 
 def write_refl(path, data, durable=False):
     path.parent.mkdir(parents=True, exist_ok=True)
     # Never overwrite an already finalized day if the clock moves backwards.
-    archived = log_dir / "Uploaded" / path.relative_to(log_dir)
-    if any(x.exists() for x in (Path(str(path)+".gz"), archived, Path(str(archived)+".gz"))) or (path.exists() and path in sealed_paths):
+    archived = log_dir / "Uploaded" / refl_relative(path)
+    old = log_dir / refl_relative(path)
+    if old != path and (old.exists() or Path(str(old)+".gz").exists()):
+        path = old  # finish an existing pre-2.3.3 day in place
+        archived = log_dir / "Uploaded" / refl_relative(path)
+    if any(x.exists() for x in (Path(str(path)+".gz"), archived, Path(str(archived)+".gz"))) or (path in sealed_paths or path in upload_reserved):
         path = path.with_name(path.name + ".late")
     with path.open("ab") as stream:
         stream.write(data)
@@ -212,8 +227,11 @@ def compress_file(path):
             shutil.copyfileobj(src, zipped)
         dst.flush()
         os.fsync(dst.fileno())
-    os.replace(temp, target)
-    path.unlink()
+    with storage_lock:
+        if target.exists():
+            raise RuntimeError(f"compression conflict: {target}")
+        os.replace(temp, target)
+        path.unlink()
     return target
 
 
@@ -590,36 +608,74 @@ def GNSSlogger() -> None:
         time.sleep(max(1.0, reset_reconnect_wait_sec))
 
 
-def pending_log_files() -> list[Path]:
-    """Return complete daily logs in either format, even if now disabled."""
+def pending_log_files(errors=None, reserve=False) -> list[Path]:
+    """Reserve closed days under lock; compress outside it."""
+    if errors is None:
+        errors = []
+    jobs = []
     with storage_lock:
         today = datetime.now().strftime("_%Y-%m-%d")
         result = sorted(path for ext in (".log", ".bin") for path in log_dir.glob("*" + ext)
-                        if path.is_file() and not path.stem.endswith(today))
-        # Include queued hierarchical files even after switching back to legacy.
-        if clock.anchor is None:
-            return result
-        cutoff = clock.now().date()
-        for subdir, suffix in ((nmea_subdir, "A"), (raw_subdir, "bin")):
-            for path in sorted((log_dir / subdir).glob("*/*/*")):
-                match = re.fullmatch(r"([a-z0-9]{4})([0-9]{3})0\.([0-9]{2})\." + suffix + r"(\.gz)?", path.name)
-                if not match or not path.is_file():
-                    continue
-                try:
-                    year = int(path.parent.name)
-                    doy = int(match[2])
-                    if path.parent.parent.name != match[1] or year % 100 != int(match[3]) or not 1 <= doy <= 365 + calendar.isleap(year):
+                        if path.is_file() and refl_relative(path) == Path(path.name)
+                        and not path.stem.endswith(today))
+        if clock.anchor is not None:
+            cutoff = clock.now().date()
+            for subdir, suffix in ((nmea_subdir, "A"), (raw_subdir, "bin")):
+                paths = list(log_dir.glob("*")) + list((log_dir / subdir).glob("*/*/*"))
+                for path in sorted(paths):
+                    match = re.fullmatch(r"([a-z0-9]{4})([0-9]{3})0\.([0-9]{2})\." + suffix + r"(\.gz)?", path.name)
+                    if not match or not path.is_file():
                         continue
-                    day = datetime(year, 1, 1).date() + timedelta(days=doy-1)
-                except ValueError:
-                    continue
-                if day >= cutoff:
-                    continue
-                if not match[4] and compression == "gzip":
-                    path = compress_file(path)
-                sealed_paths.add(path)
-                result.append(path)
-        return result
+                    relative = refl_relative(path)
+                    try:
+                        year = int(relative.parent.name)
+                        doy = int(match[2])
+                        if relative.parts[0] != subdir or relative.parent.parent.name != match[1] or year % 100 != int(match[3]) or not 1 <= doy <= 365 + calendar.isleap(year):
+                            continue
+                        day = datetime(year, 1, 1).date() + timedelta(days=doy-1)
+                    except ValueError:
+                        continue
+                    if day >= cutoff or path in upload_reserved:
+                        continue
+                    if match[4] and Path(str(path)[:-3]).exists():
+                        continue
+                    if len(path.relative_to(log_dir).parts) == 1:
+                        old = log_dir / relative
+                        if old.exists() or Path(str(old)+".gz").exists() or (path.suffix == ".gz" and Path(str(old)[:-3]).exists()):
+                            errors.append(path)
+                            print(f"FTP preparation conflict: flat and hierarchical copies of {path.name}; preserving both")
+                            continue
+                    else:
+                        flat = log_dir / path.name.removesuffix(".gz")
+                        if flat.exists() or Path(str(flat)+".gz").exists():
+                            errors.append(path)
+                            continue
+                    sealed_paths.add(path)
+                    # Also seal the flat name if an older hierarchical day is queued.
+                    sealed_paths.add(log_dir / path.name.removesuffix(".gz"))
+                    jobs.append((path, not match[4] and compression == "gzip"))
+        result = [p for p in result if p not in upload_reserved]
+        upload_reserved.update(result)
+        for path, compress in jobs:
+            upload_reserved.add(path)
+            if compress:
+                upload_reserved.update((Path(str(path)+".gz"), Path(str(path)+".gz.partial")))
+    for path, compress in jobs:
+        try:
+            output = compress_file(path) if compress else path
+            result.append(output)
+        except Exception as exc:
+            errors.append(path)
+            print(f"FTP preparation failed for {path}: {exc}")
+        finally:
+            with storage_lock:
+                for candidate in (path, Path(str(path)+".gz"), Path(str(path)+".gz.partial")):
+                    if not reserve or candidate not in result:
+                        upload_reserved.discard(candidate)
+    if not reserve:
+        with storage_lock:
+            upload_reserved.difference_update(result)
+    return result
 
 
 def ensure_remote_directory(ftp: ftplib.FTP, remote_dir: str) -> None:
@@ -640,8 +696,10 @@ def remote_size(ftp: ftplib.FTP, name: str):
     """Return remote size, or None if SIZE is unsupported or the file is absent."""
     try:
         return ftp.size(name)
-    except ftplib.all_errors:
-        return None
+    except ftplib.error_perm as exc:
+        if str(exc)[:3] in ("500", "502", "550"):
+            return None
+        raise
 
 
 def archive_uploaded(path: Path) -> None:
@@ -651,7 +709,7 @@ def archive_uploaded(path: Path) -> None:
 def _archive_uploaded(path: Path) -> None:
     archive_dir = log_dir / "Uploaded"
     archive_dir.mkdir(mode=0o755, exist_ok=True)
-    destination = archive_dir / path.relative_to(log_dir)
+    destination = archive_dir / refl_relative(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         if destination.stat().st_size == path.stat().st_size:
@@ -675,64 +733,83 @@ def upload_one_file(ftp: ftplib.FTP, path: Path) -> None:
             f"(local {local_size}, remote {existing_size})"
         )
     temporary_name = f".{path.name}.partial"
-    try:
+    # Open locally before issuing STOR. A local read error during STOR can
+    # desynchronize the control channel, so abort the session in that case.
+    with path.open("rb") as file:
         try:
             ftp.delete(temporary_name)
-        except ftplib.all_errors:
-            pass
+        except ftplib.error_perm as exc:
+            if not str(exc).startswith("550"):
+                raise
         print(f"uploading {path.name}...")
-        with path.open("rb") as file:
-            ftp.storbinary(f"STOR {temporary_name}", file)
-        uploaded_size = remote_size(ftp, temporary_name)
-        if uploaded_size != local_size:
-            raise RuntimeError(
-                f"FTP size verification failed for {path.name}: "
-                f"local {local_size}, remote {uploaded_size}"
-            )
-        ftp.rename(temporary_name, path.name)
-        archive_uploaded(path)
-        print(f"upload completed: {path.name}")
-    except Exception:
         try:
-            ftp.delete(temporary_name)
-        except ftplib.all_errors:
-            pass
-        raise
+            ftp.storbinary(f"STOR {temporary_name}", file)
+        except (ftplib.error_perm, ftplib.error_temp) as exc:
+            if str(exc)[:3] in ("450", "550", "551", "552", "553"):
+                raise
+            raise FTPConnectionLost(f"STOR interrupted: {exc}") from exc
+        except Exception as exc:
+            raise FTPConnectionLost(f"STOR interrupted: {exc}") from exc
+    uploaded_size = remote_size(ftp, temporary_name)
+    if uploaded_size != local_size:
+        raise RuntimeError(
+            f"FTP size verification failed for {path.name}: "
+            f"local {local_size}, remote {uploaded_size}"
+        )
+    ftp.rename(temporary_name, path.name)
+    archive_uploaded(path)
+    print(f"upload completed: {path.name}")
+
+
+class FTPConnectionLost(Exception):
+    """The control channel may no longer be safe to reuse."""
 
 
 def ftp_uploader() -> bool:
-    """Upload complete logs. False asks the scheduler to retry later."""
-    with storage_lock:
-        files = pending_log_files()
-        upload_reserved.update(files)
+    """One connection per scan; isolate file failures, defer all retries."""
+    errors = []
+    files = pending_log_files(errors, reserve=True)
     if not files:
-        print("FTP: nothing to upload")
-        return True
+        print(f"FTP: nothing to upload; preparation failures={len(errors)}")
+        return not errors
     ftp = None
+    succeeded = failed = attempted = 0
     try:
         ftp = ftplib.FTP()
         ftp.connect(ftp_host, port=ftp_port, timeout=20)
         ftp.login(ftp_user, ftp_password)
         ftp.voidcmd("TYPE I")
         for path in files:
-            relative = path.relative_to(log_dir)
-            root = ftp_remote_dir if len(relative.parts) == 1 else refl_remote_dir
-            ensure_remote_directory(ftp, str(PurePosixPath(root) / relative.parent.as_posix()))
-            upload_one_file(ftp, path)
-        return True
+            attempted += 1
+            try:
+                relative = refl_relative(path)
+                root = ftp_remote_dir if len(relative.parts) == 1 else refl_remote_dir
+                ensure_remote_directory(ftp, str(PurePosixPath(root) / relative.parent.as_posix()))
+                upload_one_file(ftp, path)
+                succeeded += 1
+            except (ftplib.error_perm, ftplib.error_temp) as exc:
+                failed += 1
+                if str(exc)[:3] not in ("450", "550", "551", "552", "553"):
+                    raise
+                print(f"FTP file failed; deferred {path}: {exc}")
+            except (FileNotFoundError, PermissionError, RuntimeError) as exc:
+                failed += 1
+                print(f"FTP file failed; deferred {path}: {exc}")
+        return not (errors or failed)
     except Exception as exc:
-        print(f"FTP upload failed; will retry later: {exc}")
+        print(f"FTP session stopped; will retry later: {exc}")
         return False
     finally:
         with storage_lock:
             upload_reserved.difference_update(files)
-        try:
-            ftp.quit()
-        except Exception:
+        if ftp is not None:
+            # Close locally; do not issue more FTP commands on a broken session.
             try:
                 ftp.close()
             except Exception:
                 pass
+        print(f"FTP summary: uploaded={succeeded}, file_failures={failed}, "
+              f"preparation_failures={len(errors)}, deferred={len(files)-succeeded-failed}")
 
 
 ftp_retry_needed = threading.Event()
@@ -766,8 +843,7 @@ class UploadSchedule:
     def due(self, now, tick):
         if now is None or (now.hour, now.minute) < (self.hour, self.minute):
             return False
-        return (self.last_day != now.date() or self.last_tick is None
-                or tick - self.last_tick >= self.interval)
+        return self.last_tick is None or tick - self.last_tick >= self.interval
 
     def mark(self, now, tick):
         self.last_day = now.date()
@@ -777,10 +853,21 @@ class UploadSchedule:
 def uploader_scheduler() -> None:
     if file_format == "legacy":
         # Preserve the legacy local-time schedule and startup catch-up.
-        schedule.every().day.at(upload_time).do(run_scheduled_upload)
-        schedule.every(upload_retry_minutes).minutes.do(retry_upload_if_needed)
-        if pending_log_files():
+        last_attempt = None
+        def legacy_attempt():
+            nonlocal last_attempt
+            tick = time.monotonic()
+            if last_attempt is not None and tick - last_attempt < upload_retry_minutes * 60:
+                ftp_retry_needed.set()
+                return
             run_scheduled_upload()
+            last_attempt = time.monotonic()
+        def legacy_retry():
+            if ftp_retry_needed.is_set():
+                legacy_attempt()
+        legacy_attempt()
+        schedule.every().day.at(upload_time).do(legacy_attempt)
+        schedule.every(upload_retry_minutes).minutes.do(legacy_retry)
         while True:
             try:
                 schedule.run_pending()
@@ -804,9 +891,13 @@ def uploader_scheduler() -> None:
 def retention_kind(path):
     """Recognize only logger-owned file layouts, never arbitrary user files."""
     parts = path.relative_to(log_dir).parts
+    if re.fullmatch(r"\.retention-[0-9a-f]{32}-[au]", path.name):
+        return path.name.endswith("-a")
     archived = parts[0] == "Uploaded"
     if archived:
         parts = parts[1:]
+    if not archived and len(parts) == 1 and re.fullmatch(r"[a-z0-9]{4}[0-9]{3}0\.[0-9]{2}\.(A|bin)(?:\.gz|\.late|\.gz\.partial)?", parts[0]):
+        return False
     if len(parts) == 1 and re.fullmatch(r".+_[0-9]{4}-[0-9]{2}-[0-9]{2}\.(log|bin)", parts[0]):
         return archived
     if (len(parts) == 4 and parts[0] in (nmea_subdir, raw_subdir)
@@ -822,51 +913,67 @@ def retention_kind(path):
     return None
 
 
+def retention_protected():
+    """Called under storage_lock; snapshot current writer and uploader paths."""
+    protected = set(upload_reserved)
+    if clock.spool is not None:
+        protected.add(clock.spool)
+    if file_format in ("legacy", "both"):
+        now = datetime.now()
+        protected.update((current_log_path(now), current_raw_path(now)))
+    if file_format != "legacy" and clock.anchor is not None:
+        for raw in (False, True):
+            path = refl_path(clock.now(), raw)
+            for active in (path, log_dir / refl_relative(path)):
+                protected.update((active, Path(str(active) + ".late"), Path(str(active) + ".gz")))
+    return protected
+
+
 def enforce_storage_limits():
-    """Delete oldest archived logs first, then inactive unuploaded logs."""
-    with storage_lock:
-        log_dir.mkdir(parents=True, exist_ok=True)
-        protected = set(upload_reserved)
-        if clock.spool is not None:
-            protected.add(clock.spool)
-        if file_format in ("legacy", "both"):
-            protected.update((current_log_path(datetime.now()), current_raw_path(datetime.now())))
-        if file_format != "legacy" and clock.anchor is not None:
-            for raw in (False, True):
-                path = refl_path(clock.now(), raw)
-                protected.update((path, Path(str(path) + ".late"), Path(str(path) + ".gz")))
-        total = 0
-        candidates = []
-        for root, dirs, names in os.walk(log_dir, followlinks=False):
-            dirs[:] = [d for d in dirs if not (Path(root)/d).is_symlink()]
-            for name in names:
-                path = Path(root)/name
+    """Scan outside the writer lock; atomically detach each eligible file."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    total = 0
+    candidates = []
+    for root, dirs, names in os.walk(log_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if not (Path(root)/d).is_symlink()]
+        for name in names:
+            path = Path(root)/name
+            try:
                 if path.is_symlink() or not path.is_file():
                     continue
-                try:
-                    stat = path.stat()
-                except OSError:
+                stat = path.stat()
+            except OSError:
+                continue
+            total += stat.st_size
+            kind = retention_kind(path)
+            if kind is not None and (kind or delete_unuploaded_on_full):
+                candidates.append((not kind, stat.st_mtime_ns, str(path), path, stat))
+    limit = max_storage_mb * 1024**2
+    reserve = min_free_space_mb * 1024**2
+    def reasons():
+        return [reason for condition, reason in ((total > limit, "log capacity"), (shutil.disk_usage(log_dir).free < reserve, "low free space")) if condition]
+    for unuploaded, _, _, path, stat in sorted(candidates):
+        why = reasons()
+        if not why:
+            break
+        # Rename under lock so a writer cannot reopen the same inode before unlink.
+        # A crash leaves a recognizable tombstone for the next retention pass.
+        tomb = path.with_name(".retention-" + uuid.uuid4().hex + ("-u" if unuploaded else "-a"))
+        try:
+            with storage_lock:
+                if path in retention_protected() or path.is_symlink():
                     continue
-                total += stat.st_size
-                kind = retention_kind(path)
-                if kind is not None and path not in protected and (kind or delete_unuploaded_on_full):
-                    candidates.append((not kind, stat.st_mtime_ns, str(path), path, stat.st_size))
-        limit = max_storage_mb * 1024**2
-        reserve = min_free_space_mb * 1024**2
-        def reasons():
-            return [reason for condition, reason in ((total > limit, "log capacity"), (shutil.disk_usage(log_dir).free < reserve, "low free space")) if condition]
-        for unuploaded, _, _, path, size in sorted(candidates):
-            why = reasons()
-            if not why:
-                break
-            try:
-                path.unlink()
-                total -= size
-                print(f"retention deleted {path} ({size} bytes; {'UNUPLOADED DATA LOSS' if unuploaded else 'uploaded'}; {', '.join(why)})", flush=True)
-            except OSError as exc:
-                print(f"retention deletion failed: {path}: {exc}", flush=True)
-        if reasons():
-            print(f"retention warning: limits unmet; no eligible files remain ({total} bytes)", flush=True)
+                current = path.stat()
+                if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns):
+                    continue
+                path.rename(tomb)
+            tomb.unlink()
+            total -= stat.st_size
+            print(f"retention deleted {path} ({stat.st_size} bytes; {'UNUPLOADED DATA LOSS' if unuploaded else 'uploaded'}; {', '.join(why)})", flush=True)
+        except OSError as exc:
+            print(f"retention deletion failed: {path}: {exc}", flush=True)
+    if reasons():
+        print(f"retention warning: limits unmet; no eligible files remain ({total} bytes)", flush=True)
 
 
 def retention_worker():

@@ -3,6 +3,7 @@ Description=GPS logger by Naoya Kadota (https://nkadota.com)
 
 [Service]
 WorkingDirectory=/opt/gps-logger/
+Environment=PYTHONUNBUFFERED=1
 Environment=GPS_LOGGER_CONFIG=/etc/gps-logger/config.ini
 ExecStart=/opt/gps-logger/.venv/bin/python /opt/gps-logger/GPSlogger.py
 Restart=always

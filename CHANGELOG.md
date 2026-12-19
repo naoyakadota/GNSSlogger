@@ -1,10 +1,28 @@
+## 2.3.3
+
+- Flat active and queued gnssrefl files; canonical hierarchical FTP and Uploaded paths.
+- Reserve closed files and compress outside storage lock.
+- Retention scans and unlinks outside the shared lock; revalidate and atomically detach candidates under lock.
+- Preserve older hierarchical queues and active files; retain ambiguous duplicates.
+
 # Changelog
+## 2.3.2
+
+- Isolate per-file compression and FTP failures; keep failed files for later scans.
+- One FTP connection per scan, no immediate reconnect or retry; stop on unsafe control-channel errors.
+- Enforce monotonic minimum retry interval across daily boundaries.
+- Enable unbuffered systemd logs and session summaries.
+- Preserve configuration aliases and storage formats.
+
 ## 2.3.1
 
-- Added format-aware interactive installation and FTP destination checks; preserve existing storage settings and paths. More intuitive description (e.g. legacy vs gnssrefl).
-- Added optional hierarchical GNSS UTC storage, four-character site IDs, gzip and hierarchical FTP archives for gnssrefl-compatible datalogging
+- Added format-aware interactive installation and FTP destination checks; preserve existing storage settings and paths.
+
+- Added optional hierarchical GNSS UTC storage, four-character site IDs, gzip and hierarchical FTP archives.
 - Added persistent pre-anchor journals, monotonic UTC backdating and per-RMC updates without host clock fallback.
-- A feature to prevent files from flooding - the system now deletes the oldest files.
+- Preserved legacy defaults and configurable initialization.
+- Removed fixed ten-minute UTC cutoff; hierarchical upload scheduling follows configured daily_at and monotonic periodic rescans.
+
 
 ## 2.3.0 - 2026-12-16
 

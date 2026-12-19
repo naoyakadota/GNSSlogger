@@ -1,4 +1,4 @@
-# GPS Logger 2.3.1
+# GPS Logger 2.3.3
 
 English | [日本語](README.ja.md)
 
@@ -84,7 +84,7 @@ sudo ./setup.sh
 Raspberry Pi models. The installer exposes that system package to its dedicated
 virtual environment.
 
-The installer asks for device name, FTP credentials, storage format (1 legacy, 2 gnssrefl, 3 both), station ID only for modes 2/3, NMEA/raw logging, applicable FTP destinations, and local data directory. Legacy destination is the complete path; hierarchical destination is the base under which nmea/ and raw/ are created. No device name is appended. Existing installations retain storage settings and FTP paths. Advanced defaults are written to config.ini.
+The installer ask for device name, FTP credentials, storage format (1 legacy, 2 gnssrefl, 3 both), station ID only for modes 2/3, NMEA/raw logging, applicable FTP destinations, and local data directory. Legacy destination is the complete path; hierarchical destination is the base under which nmea/ and raw/ are created. No device name is appended. Existing installations retain storage settings and FTP paths. Advanced defaults are written to config.ini.
 
 ### FTP preflight
 
@@ -398,21 +398,13 @@ unverified local files and retries hourly.ss
   `0600`.
 - The service runs as root.
 
-## 16. Others
-
+## 16.Others
 ### 2.3.1: gnssrefl-compatible storage
 
 Edit `/etc/gps-logger/config.ini` (stop the service first). Existing installations default to `legacy`; `both` writes both layouts. Set `[device] site_id = ex01`, `[storage] file_format = gnssrefl`, `nmea_logging = true`, `raw_logging = true`, `compression = gzip`, `compression_level = 6`, `nmea_subdir = nmea`, `raw_subdir = raw`, and `[ftp] gnssrefl_remote_dir = /REFL_CODE` (the shared root, not the station directory). Restart the service. The legacy FTP root remains `legacy_remote_dir`. Setup preserves these settings on upgrades.
-
 Files: `nmea/ex01/2026/ex013510.26.A.gz` and `raw/ex01/2026/ex013510.26.bin.gz`. The raw tree is a logger extension, not a gnssrefl input. Active files are uncompressed; closed days are compressed before upload. Legacy files retain their original format and local-date naming. Hierarchical uploads retain relative paths in the server and local Uploaded archive. `compression = none` disables compression for hierarchical files. In hierarchical modes the upload schedule is UTC.
 
-UTC is established and updated by every checksum-valid RMC (A or V) with a valid date/time and year >= minimum_year. Hierarchical files become eligible at UTC midnight; the configured daily upload time controls when scanning begins. Incorrect but plausible RMC dates can still misclassify data. Before confirmation, a per-process binary journal under pending/site stores monotonic timestamps and raw/NMEA chunks; it is not uploaded. After confirmation, chunks are assigned by extrapolated UTC and replayed. Abandoned .journal and interrupted .recovery files are retained for manual recovery, never automatically replayed. Journal records use big-endian double monotonic seconds, two unsigned 32-bit lengths, then raw and NMEA bytes. Day boundaries are chunk-granular, not frame-granular. Pending storage can grow without limit if UTC never confirms. Legacy mode retains host dates; hierarchical uploads require an anchor even after switching to legacy. Late data is retained in .late files.
-
-For gnssrefl set REFL_CODE to the shared root and run `nmea2snr ex01 2026 351`. For raw conversion use `gzip -dk ex013510.26.bin.gz` then `convbin -r rtcm3 ex013510.26.bin` (or `-r ubx` for UBX). Raw is the exact mixed serial stream, not a pure RTCM file; use a protocol extractor if your decoder cannot skip other bytes. Direct gzip input and actual gnssrefl/RTKLIB execution have not been tested here.
-
 ### Automatic storage retention
-
 At startup and every five minutes, the logger checks total regular-file size under `log_dir` and free space on its filesystem. Defaults: `max_storage_mb = 10240` (10 GiB), `min_free_space_mb = 2048` (2 GiB), `delete_unuploaded_on_full = true` in `[storage]`. Uploaded logs are deleted oldest modification time first, then inactive unuploaded logs (including abandoned journals and late files). Active daily logs, the current journal, and reserved FTP files are protected; compression and replay share the storage lock. Unrecognized files count toward capacity but are never deleted. Deletions and unmet limits are logged. Set `delete_unuploaded_on_full = false` to prevent deletion of unuploaded data. Limits are best effort, not a guarantee against disk exhaustion; checks can wait for compression/replay, and active files alone can exceed limits. Applies to all storage modes.
-
 
 See [CHANGELOG.md](CHANGELOG.md) for release history.

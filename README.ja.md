@@ -1,4 +1,4 @@
-# GPS Logger 2.3.1
+# GPS Logger 2.3.3
 
 [English](README.md) | 日本語
 
@@ -241,7 +241,9 @@ nmea_logging = true
 raw_logging = true
 ```
 
-既存の `log_dir` は変更不要です。新項目がない旧configではそれぞれ `true` / `false` が適用されます。両方をfalseにはできません。`.log` はNMEAのみ、`.bin` はNMEA、RTCM、UBX、command応答、その他の受信バイト列をすべて無加工で保存します。RINEXやRTCM専用ファイルではありません。`legacy`モードの場合，各ファイルはホスト(linux os)のシステムが用いる日付ごとに分割され、FTPで個別転送されます。
+既存の `log_dir` は変更不要です。新項目がない旧configではそれぞれ `true` / `false` が適用されます。両方をfalseにはできません。`.log` はNMEAのみ、`.bin` はNMEA、RTCM、UBX、command応答、その他の受信バイト列をすべて無加工で保存します。RINEXやRTCM専用ファイルではありません。各ファイルはホストのローカル日付ごとに分割され、FTPで個別転送されます。
+
+受信機側の出力設定はローカルの起動コマンドファイルで行うことができます。設定ファイルのデフォルトパスは`/etc/gps-logger/startup_commands.txt`です．
 
 既存の `after_no_valid_nmea_sec` はNMEA有効時にはNMEA、Raw専用モードでは受信バイトの有無を監視します。自動検出はNMEAおよび正常なRTCM3/UBXフレームを対象とします。他形式のRaw専用受信機はportとbaudを固定してください。NMEA抽出で識別するバイナリフレームはRTCM3とUBXのみですが、Raw記録はパーサーに依存しません。
 
@@ -338,18 +340,17 @@ journalでlogin、path、権限、size確認、同名file競合のerrorを確認
 - `config.ini`には復元可能なFTP passwordがあるため、権限`0600`を維持します。　そのため、rootのパスワード管理には注意してください。
 - serviceはrootで実行されます
 
-
 ## 16. その他
-### 2.3.1: gnssrefl互換保存
 
-サービス停止後 `/etc/gps-logger/config.ini` を編集します。`[device] site_id = ex01`（英数字4文字）、`[storage] file_format = gnssrefl`、`nmea_logging = true`、`raw_logging = true`、`compression = gzip`、`compression_level = 6`、`nmea_subdir = nmea`、`raw_subdir = raw`、`[ftp] gnssrefl_remote_dir = /REFL_CODE`（共有ルート）を設定し再起動します。既定は `legacy`、`both` は両形式を保存します。従来のFTP先は `legacy_remote_dir` のままです。setupは新設定を保持します。
+### gnssrefl互換保存
+
+gnssreflにそのまま適用できるフォルダ構成で観測ファイルを保存する機能です．サービス停止後 `/etc/gps-logger/config.ini` を編集します。`[device] site_id = ex01`（英数字4文字）、`[storage] file_format = gnssrefl`、`nmea_logging = true`、`raw_logging = true`、`compression = gzip`、`compression_level = 6`、`nmea_subdir = nmea`、`raw_subdir = raw`、`[ftp] gnssrefl_remote_dir = /REFL_CODE`（共有ルート）を設定し再起動します。既定は `legacy`、`both` は両形式を保存します。従来のFTP先は `legacy_remote_dir` のままです。setupは新設定を保持します。
 
 保存例：`nmea/ex01/2026/ex013510.26.A.gz`、`raw/ex01/2026/ex013510.26.bin.gz`。rawは独自拡張です。記録中は非圧縮、終了日分を圧縮して階層を保持したまま転送・Uploadedへ移動します。`compression = none` で新形式の圧縮を無効化できます。旧形式は従来のローカル日付・非圧縮を維持します。新形式使用時の転送時刻はUTCです。
 
 ソフトウェア内部のUTCはチェックサム正常で有効な日付・時刻の-RMCセンテンスを受信するたびに更新します。時刻確定前は測位情報はpending/site のプロセス別ジャーナルに別途保存し、確定後にシステム内の経過時間情報からUTCを逆算し日別に移行します。再起動で残った .journal や移行中断の .recovery は手動復旧用に保持します。ファイル命名形式はビッグエンディアンのdouble（単調時計秒）、uint32のraw長とNMEA長、続いてrawとNMEAです。日付境界はチャンク単位です。
 
 ### 容量ベースの自動削除
-
 起動時と5分ごとにログディレクトリ内の通常ファイルの合計サイズと、そのファイルシステムの空き容量を確認します。`[storage]` の既定値は `max_storage_mb = 10240`（10 GiB）、`min_free_space_mb = 2048`（2 GiB）、`delete_unuploaded_on_full = true` です。転送済みを更新日時の古い順に削除し、不足時は非アクティブな未転送ログ（放置されたジャーナルや late ファイルを含む）を削除します。記録中の日別ファイル、現在のジャーナル、FTP予約済みファイルは保護し、圧縮・復元とは排他制御します。未知のファイルは容量に算入しますが削除しません。削除と容量不足はログに出力します。未転送データを保護するには `delete_unuploaded_on_full = false` を設定してください。全保存モードに適用されます。
 
 更新履歴は[CHANGELOG.md](CHANGELOG.md)を参照してください。

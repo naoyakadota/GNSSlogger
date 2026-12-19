@@ -35,8 +35,8 @@ class ReflTests(unittest.TestCase):
             with mock.patch.object(gps.time, 'monotonic', return_value=gps.clock.tick+1):
                 gps.record_chunk(gps.MixedStreamParser(), rmc('161226', '123457').encode(), datetime(2026,12,17))
             data += rmc('161226', '123457').encode()
-            raw = Path(tmp)/'raw/ex01/2026/ex013500.26.bin'
-            nmea = Path(tmp)/'nmea/ex01/2026/ex013500.26.A'
+            raw = Path(tmp)/'ex013500.26.bin'
+            nmea = Path(tmp)/'ex013500.26.A'
             self.assertEqual(raw.read_bytes(), data)
             self.assertEqual(nmea.read_bytes(), rmc('161226').encode()+rmc('161226', '123457').encode())
             self.assertTrue((Path(tmp)/'test1_2026-12-17.bin').exists())
@@ -68,16 +68,16 @@ class ReflTests(unittest.TestCase):
                 self.assertEqual(gps.pending_log_files(), [])
             record(21, rmc('171226','000000').encode())
             self.assertTrue(abandoned.exists())
-            self.assertEqual((Path(tmp)/'raw/ex01/2026/ex013500.26.bin').read_bytes(), b'pre-anchor'+rmc('161226','235959').encode())
-            self.assertEqual((Path(tmp)/'raw/ex01/2026/ex013510.26.bin').read_bytes(), rmc('171226','000000').encode())
+            self.assertEqual((Path(tmp)/'ex013500.26.bin').read_bytes(), b'pre-anchor'+rmc('161226','235959').encode())
+            self.assertEqual((Path(tmp)/'ex013510.26.bin').read_bytes(), rmc('171226','000000').encode())
             self.assertFalse((Path(tmp)/'raw/ex01/2001').exists())
             gps.clock.update(rmc('181226','000001'), 22)
             self.assertEqual(gps.clock.anchor.day, 18)
 
     def test_midnight_eligibility(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(gps, log_dir=Path(tmp), file_format='gnssrefl', site_id='ex01', clock=gps.GNSSClock(), sealed_paths=set()):
-            old = Path(tmp)/'nmea/ex01/2026/ex013500.26.A'
-            old.parent.mkdir(parents=True)
+            old = Path(tmp)/'ex013500.26.A'
+            old.parent.mkdir(parents=True, exist_ok=True)
             old.write_bytes(b'old')
             current = old.with_name('ex013510.26.A')
             current.write_bytes(b'current')
@@ -100,3 +100,5 @@ class ReflTests(unittest.TestCase):
             self.assertFalse(planner.due(now, 3609))
             self.assertTrue(planner.due(now, 3610))
             self.assertTrue(planner.due(now.replace(day=18), 3611))
+            planner.mark(now, 3610)
+            self.assertFalse(planner.due(now.replace(day=18), 3611))
